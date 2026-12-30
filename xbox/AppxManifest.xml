@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10" xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10" xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities" IgnorableNamespaces="uap rescap">
+  <Identity Name="HomeDev.TurokEvolution" Publisher="CN=HomeDev" Version="1.1.4.0" ProcessorArchitecture="x64" />
+  <Properties><DisplayName>Turok Evolution</DisplayName><PublisherDisplayName>HomeDev</PublisherDisplayName><Logo>Assets\Store.png</Logo></Properties>
+  <Dependencies><TargetDeviceFamily Name="Windows.Universal" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0" /></Dependencies>
+  <Resources><Resource Language="en-us" /></Resources>
+  <Applications>
+    <Application Id="App" Executable="App.exe" EntryPoint="App.App">
+      <uap:VisualElements DisplayName="Turok Evolution" Description="Needs your own game files" BackgroundColor="#0b1408" Square150x150Logo="Assets\Square150.png" Square44x44Logo="Assets\Square44.png">
+        <uap:DefaultTile Wide310x150Logo="Assets\Wide310.png" /><uap:SplashScreen Image="Assets\Splash.png" BackgroundColor="#0b1408" />
+      </uap:VisualElements>
+      <Extensions><uap:Extension Category="windows.protocol"><uap:Protocol Name="homedev-turokevolution" /></uap:Extension><uap:Extension Category="windows.fileTypeAssociation"><uap:FileTypeAssociation Name="turokdata"><uap:SupportedFileTypes><uap:FileType>.tre</uap:FileType><uap:FileType>.xbe</uap:FileType><uap:FileType>.xmv</uap:FileType><uap:FileType>.bin</uap:FileType><uap:FileType>.txt</uap:FileType></uap:SupportedFileTypes></uap:FileTypeAssociation></uap:Extension></Extensions>
+    </Application>
+  </Applications>
+  <Capabilities><Capability Name="internetClientServer" /><Capability Name="privateNetworkClientServer" /><rescap:Capability Name="expandedResources" /><rescap:Capability Name="broadFileSystemAccess" /><uap:Capability Name="removableStorage" /></Capabilities>
+</Package>

@@ -1,0 +1,20 @@
+# everything that is made from the game or fetched: never commit these
+/base/
+/lifted
+/disc/
+/build/
+/fast/
+/fastobj/
+/old/
+/usb/
+/xbox/out/
+/xbox/pkg/
+/xbox/shaders/
+*.pak
+*.iso
+*.xbe
+*.msix
+*.log
+/fastlink.*
+__pycache__/
+/user/

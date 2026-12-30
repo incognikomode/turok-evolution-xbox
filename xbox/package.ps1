@@ -1,0 +1,10 @@
+# package.ps1 <layout folder> <out.msix> <version>: icons (drawn here, no game art), manifest version, pack, sign
+param($L, $Out, $Ver); $ErrorActionPreference = 'Stop'; $kit = $env:WINKIT_BIN; Add-Type -AssemblyName System.Drawing; New-Item -ItemType Directory -Force "$L\Assets" | Out-Null
+foreach ($a in @('Store', 50, 50), @('Square44', 44, 44), @('Square150', 150, 150), @('Wide310', 310, 150), @('Splash', 620, 300)) {
+    $i = [Drawing.Bitmap]::new($a[1], $a[2]); $g = [Drawing.Graphics]::FromImage($i); $g.SmoothingMode = 'AntiAlias'; $g.Clear([Drawing.Color]::FromArgb(11, 20, 8)); $m = [math]::Min($a[1], $a[2]); $g.TranslateTransform($a[1] / 2, $a[2] / 2); $g.ScaleTransform($m / 100, $m / 100); $null = 0
+    $p = [Drawing.Pen]::new([Drawing.Color]::FromArgb(200, 60, 30), 5); $g.DrawEllipse($p, -38, -38, 76, 76)
+    $q = [Drawing.Pen]::new([Drawing.Color]::FromArgb(240, 180, 60), 7); $q.LineJoin = "Round"; $g.DrawLines($q, [Drawing.PointF[]]@([Drawing.PointF]::new(-22, -18), [Drawing.PointF]::new(22, -18))); $g.DrawLine($q, 0, -18, 0, 26); $i.Save("$L\Assets\$($a[0]).png", [Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $i.Dispose() }
+$f = "$L\AppxManifest.xml"; (Get-Content $f -Raw) -replace '(<Identity[^>]* Version=")[^"]+', "`${1}$Ver" | Set-Content $f -Encoding utf8
+$o = & "$kit\makeappx.exe" pack /o /h SHA256 /d $L /p $Out; if ($LASTEXITCODE) { $o | Select-Object -Last 8; throw 'makeappx error' }
+$cert = Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -eq 'CN=HomeDev' -and $_.HasPrivateKey -and $_.NotAfter -gt (Get-Date) } | Select-Object -First 1; if (-not $cert) { $cert = New-SelfSignedCertificate -Type Custom -Subject 'CN=HomeDev' -KeyUsage DigitalSignature -FriendlyName 'Xbox Dev Mode test signing' -CertStoreLocation Cert:\CurrentUser\My -TextExtension @('2.5.29.37={text}1.3.6.1.5.5.7.3.3', '2.5.29.19={text}') }
+& "$kit\signtool.exe" sign /q /fd SHA256 /sha1 $cert.Thumbprint $Out; if ($LASTEXITCODE) { throw 'signing error' }; "$Out $Ver"

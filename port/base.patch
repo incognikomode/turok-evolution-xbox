@@ -1,0 +1,1650 @@
+diff --git a/xboxrecomp/src/d3d/d3d8_device.c b/xboxrecomp/src/d3d/d3d8_device.c
+index 027de02..f71de5f 100644
+--- a/xboxrecomp/src/d3d/d3d8_device.c
++++ b/xboxrecomp/src/d3d/d3d8_device.c
+@@ -1427,7 +1427,6 @@ static void up_ring_shutdown(void)
+ /* Append data to a ring, returns its byte offset. Returns (UINT)-1 on failure. */
+ static UINT up_ring_upload(UpRing *ring, const void *data, UINT size)
+ {
+-    void *mapped;
+     uint32_t map_type;
+     UINT offset;
+ 
+@@ -1446,13 +1445,9 @@ static UINT up_ring_upload(UpRing *ring, const void *data, UINT size)
+         map_type = RHI_MAP_WRITE_NO_OVERWRITE;
+     }
+ 
+-    mapped = rhi_buffer_map(ring->buffer, map_type);
+-    if (!mapped) return (UINT)-1;
+-
+     offset = ring->offset;
+-    memcpy((BYTE *)mapped + offset, data, size);
+-
+-    rhi_buffer_unmap(ring->buffer);
++    if (rhi_buffer_write(ring->buffer, map_type, offset, data, size) != 0)
++        return (UINT)-1;
+ 
+     ring->offset = (offset + size + 15) & ~15;  /* 16-byte align */
+     return offset;
+diff --git a/xboxrecomp/src/d3d/rhi.c b/xboxrecomp/src/d3d/rhi.c
+index 9d86be7..5f353ea 100644
+--- a/xboxrecomp/src/d3d/rhi.c
++++ b/xboxrecomp/src/d3d/rhi.c
+@@ -78,8 +78,16 @@ int rhi_device_create(const RhiDeviceDesc *d)
+         fflush(stderr);
+         return -1;
+     }
+-    if (g_rhi->device_create(d) == 0)
++    if (g_rhi->device_create(d) == 0) {
++#if defined(_WIN32)
++        if (g_rhi == &rhi_d3d11_backend) {
++            const RhiBackend *t = rhi_d3d11_start_thread();
++            if (t)
++                g_rhi = t;
++        }
++#endif
+         return 0;
++    }
+     if (g_rhi != g_backends[0] && g_backends[0]) {
+         fprintf(stderr, "[RHI] the %s renderer could not start; using %s\n",
+                 g_rhi->name, g_backends[0]->name);
+@@ -105,6 +113,17 @@ RhiBuffer *rhi_buffer_create(const RhiBufferDesc *d, const void *init) { return
+ void  rhi_buffer_destroy(RhiBuffer *b)                  { if (b) g_rhi->buffer_destroy(b); }
+ void *rhi_buffer_map(RhiBuffer *b, uint32_t mode)       { return g_rhi->buffer_map(b, mode); }
+ void  rhi_buffer_unmap(RhiBuffer *b)                    { g_rhi->buffer_unmap(b); }
++int   rhi_buffer_write(RhiBuffer *b, uint32_t mode, uint32_t offset, const void *data, uint32_t size)
++{
++    void *p;
++    if (g_rhi->buffer_write)
++        return g_rhi->buffer_write(b, mode, offset, data, size);
++    if ((p = g_rhi->buffer_map(b, mode)) == NULL)
++        return -1;
++    memcpy((char *)p + offset, data, size);
++    g_rhi->buffer_unmap(b);
++    return 0;
++}
+ void  rhi_buffer_update(RhiBuffer *b, const void *data) { g_rhi->buffer_update(b, data); }
+ 
+ RhiImage *rhi_image_create(const RhiImageDesc *d, const RhiSubresourceData *init) { return g_rhi->image_create(d, init); }
+diff --git a/xboxrecomp/src/d3d/rhi.h b/xboxrecomp/src/d3d/rhi.h
+index a74e1c2..6b6eb35 100644
+--- a/xboxrecomp/src/d3d/rhi.h
++++ b/xboxrecomp/src/d3d/rhi.h
+@@ -491,6 +491,9 @@ int  rhi_occlusion_begin(void);          /* 0 when counting has started */
+ void rhi_occlusion_end(RhiOcclusion *out);
+ int  rhi_occlusion_result(const RhiOcclusion *t, uint64_t *samples);
+ 
++/* Bytes into part of a dynamic buffer: map, copy, unmap in one call. 0 when done. */
++int  rhi_buffer_write(RhiBuffer *b, uint32_t mode, uint32_t offset, const void *data, uint32_t size);
++
+ /* ---- backends ----------------------------------------------------------------- */
+ 
+ /* For a test that makes its own D3D11 device: hand it to the backend in
+diff --git a/xboxrecomp/src/d3d/rhi_backend.h b/xboxrecomp/src/d3d/rhi_backend.h
+index 000d798..866dd00 100644
+--- a/xboxrecomp/src/d3d/rhi_backend.h
++++ b/xboxrecomp/src/d3d/rhi_backend.h
+@@ -85,9 +85,14 @@ typedef struct RhiBackend {
+     int  (*occlusion_begin)(void);
+     void (*occlusion_end)(RhiOcclusion *);
+     int  (*occlusion_result)(const RhiOcclusion *, uint64_t *);
++    /* NULL: rhi.c maps, copies and unmaps. */
++    int  (*buffer_write)(RhiBuffer *, uint32_t, uint32_t, const void *, uint32_t);
+ } RhiBackend;
+ 
+ extern const RhiBackend rhi_d3d11_backend;
++/* The same with its context on a thread of its own; NULL when not asked for
++ * (RECOMP_RENDER_THREAD=1). Called once the device exists. */
++const RhiBackend *rhi_d3d11_start_thread(void);
+ extern const RhiBackend rhi_vulkan_backend;     /* rhi_vulkan.c, RHI_HAVE_VULKAN */
+ 
+ /* The backend in use (rhi.c). */
+diff --git a/xboxrecomp/src/d3d/rhi_d3d11.c b/xboxrecomp/src/d3d/rhi_d3d11.c
+index 5128a6d..86c0980 100644
+--- a/xboxrecomp/src/d3d/rhi_d3d11.c
++++ b/xboxrecomp/src/d3d/rhi_d3d11.c
+@@ -12,8 +12,10 @@
+ 
+ #define COBJMACROS
+ #include <windows.h>
+-#include <d3d11.h>
++#include <d3d11_1.h>
+ #include <d3dcompiler.h>
++#include <stddef.h>
++#include <emmintrin.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -140,7 +142,10 @@ SAME(RHI_APPEND, D3D11_APPEND_ALIGNED_ELEMENT);
+ 
+ /* ---- the objects --------------------------------------------------------------- */
+ 
+-struct RhiBuffer       { ID3D11Buffer *b; RhiBufferDesc desc; };
++struct RhiBuffer       { ID3D11Buffer *b; RhiBufferDesc desc;
++                         /* a small uniform buffer that lives in the ring (uniform_ring below) */
++                         void *cpu, *sent; uint32_t at, gen; int changed;     int direct;                          /* mapped by the title's thread itself */
++};
+ struct RhiImage        { ID3D11Resource *res; RhiImageDesc desc; LONG refs; };
+ struct RhiView         { ID3D11View *v; uint32_t kind; RhiImage *image; };
+ struct RhiShader       { uint32_t stage; ID3D11DeviceChild *sh; ID3DBlob *blob; };
+@@ -278,6 +283,24 @@ static UINT g_swap_flags;   /* the swap chain's creation flags */
+ static int  g_tearing;      /* created with ALLOW_TEARING */
+ static int  g_vrr;          /* rhi_swapchain_set_vrr */
+ 
++/* An Xbox One in developer mode gives an app feature level 10.0, and shader
++ * model 4 with it. RECOMP_D3D_LEVEL10=1 is the same limit on a PC. */
++static const D3D_FEATURE_LEVEL k_level10 = D3D_FEATURE_LEVEL_10_0;
++static int level10(void)
++{
++#ifdef RECOMP_XBOX_APP
++    return 1;
++#else
++    static int v = -1;
++    if (v < 0) { const char *e = getenv("RECOMP_D3D_LEVEL10"); v = e && *e == '1'; }
++    return v;
++#endif
++}
++static const char *shader_target(const char *t)
++{
++    return !level10() ? t : t[0] == 'v' ? "vs_4_0" : "ps_4_0";
++}
++
+ static HRESULT create_device_and_swap(DXGI_SWAP_CHAIN_DESC *scd, UINT *create_flags,
+                                       D3D_FEATURE_LEVEL *feature_level)
+ {
+@@ -289,7 +312,7 @@ static HRESULT create_device_and_swap(DXGI_SWAP_CHAIN_DESC *scd, UINT *create_fl
+     if (requested && *requested && !matched)
+         fprintf(stderr, "[RHI] Requested GPU unavailable: %s; using automatic selection\n", requested);
+     hr = D3D11CreateDeviceAndSwapChain(selected, driver, NULL,
+-                                               *create_flags, NULL, 0, D3D11_SDK_VERSION,
++                                               *create_flags, level10() ? &k_level10 : NULL, level10() ? 1 : 0, D3D11_SDK_VERSION,
+                                                scd, &g_swap, &g_dev, feature_level, &g_ctx);
+ 
+     /* The debug layer is only present with Graphics Tools installed. Without
+@@ -298,13 +321,13 @@ static HRESULT create_device_and_swap(DXGI_SWAP_CHAIN_DESC *scd, UINT *create_fl
+         fprintf(stderr, "D3D8: D3D11 debug layer unavailable (0x%08lX), creating without it\n", hr);
+         *create_flags &= ~(UINT)D3D11_CREATE_DEVICE_DEBUG;
+         hr = D3D11CreateDeviceAndSwapChain(selected, driver, NULL,
+-                                           *create_flags, NULL, 0, D3D11_SDK_VERSION,
++                                           *create_flags, level10() ? &k_level10 : NULL, level10() ? 1 : 0, D3D11_SDK_VERSION,
+                                            scd, &g_swap, &g_dev, feature_level, &g_ctx);
+     }
+     if (FAILED(hr) && selected) {
+         fprintf(stderr, "[RHI] Selected GPU failed (0x%08lX); retrying the system hardware adapter\n", hr);
+         hr = D3D11CreateDeviceAndSwapChain(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
+-                *create_flags, NULL, 0, D3D11_SDK_VERSION, scd, &g_swap, &g_dev, feature_level, &g_ctx);
++                *create_flags, level10() ? &k_level10 : NULL, level10() ? 1 : 0, D3D11_SDK_VERSION, scd, &g_swap, &g_dev, feature_level, &g_ctx);
+     }
+     if (selected) IDXGIAdapter_Release(selected);
+     if (SUCCEEDED(hr)) {
+@@ -512,15 +535,142 @@ static RhiBuffer *d_buffer_create(const RhiBufferDesc *d, const void *initial)
+     return b;
+ }
+ 
++/* ---- the uniform ring -------------------------------------------------------------
++ *
++ * Every draw changes a few hundred bytes to 3 KB of constants, and a
++ * Map(WRITE_DISCARD) of a small buffer asks the driver for new memory each
++ * time: 25 to 67 us on an Xbox One, more than the draw. With constant buffer
++ * offsets (D3D11.1) all of them share one big buffer that is only discarded
++ * when it is full, 1.4 us each. A mapped uniform buffer is then plain memory;
++ * what changed is copied into the ring when a draw needs it. */
++#define UNIFORM_RING (8u * 1024u * 1024u)
++static ID3D11Buffer         *g_ring;
++static ID3D11DeviceContext1 *g_ctx1;
++static uint32_t              g_ring_at, g_ring_gen = 1;
++static RhiBuffer            *g_ubound[2][14];
++static uint32_t              g_udirty[2];
++
++static int uniform_ring(void)
++{
++    static int state;                    /* 0 not asked, 1 on, 2 off */
++    if (!state) {
++        D3D11_FEATURE_DATA_D3D11_OPTIONS o;
++        D3D11_BUFFER_DESC bd = { UNIFORM_RING, D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER,
++                                 D3D11_CPU_ACCESS_WRITE, 0, 0 };
++        const char *v = getenv("RECOMP_UNIFORM_RING");
++        memset(&o, 0, sizeof o);
++        state = 2;
++        if (!(v && *v == '0') &&
++            SUCCEEDED(ID3D11Device_CheckFeatureSupport(g_dev, D3D11_FEATURE_D3D11_OPTIONS, &o, sizeof o)) &&
++            o.ConstantBufferOffsetting && o.MapNoOverwriteOnDynamicConstantBuffer &&
++            SUCCEEDED(ID3D11DeviceContext_QueryInterface(g_ctx, &IID_ID3D11DeviceContext1, (void **)&g_ctx1)) &&
++            SUCCEEDED(ID3D11Device_CreateBuffer(g_dev, &bd, NULL, &g_ring)))
++            state = 1;
++        fprintf(stderr, "[RHI] uniform ring: %s\n", state == 1 ? "on" : "off");
++    }
++    return state == 1;
++}
++
++static void uniform_send(RhiBuffer *b)
++{
++    D3D11_MAPPED_SUBRESOURCE m;
++    uint32_t size = (b->desc.size + 255u) & ~255u;
++    D3D11_MAP mode = D3D11_MAP_WRITE_NO_OVERWRITE;
++
++    if (g_ring_at + size > UNIFORM_RING) {
++        g_ring_at = 0;
++        g_ring_gen++;                    /* everything sent before is gone */
++        g_udirty[0] = g_udirty[1] = 0x3FFFu;
++    }
++    if (!g_ring_at)
++        mode = D3D11_MAP_WRITE_DISCARD;
++    if (FAILED(ID3D11DeviceContext_Map(g_ctx, (ID3D11Resource *)g_ring, 0, mode, 0, &m)))
++        return;
++    memcpy((char *)m.pData + g_ring_at, b->cpu, b->desc.size);
++    ID3D11DeviceContext_Unmap(g_ctx, (ID3D11Resource *)g_ring, 0);
++    memcpy(b->sent, b->cpu, b->desc.size);
++    b->at = g_ring_at;
++    b->gen = g_ring_gen;
++    b->changed = 0;
++    g_ring_at += size;
++}
++
++/* Before a draw: what is bound, in the ring and at its place. */
++static void uniforms_flush(void)
++{
++    uint32_t s, i, gen;
++
++    if (!g_ring)
++        return;
++    do {
++        gen = g_ring_gen;
++        for (s = 0; s < 2; s++)
++            for (i = 0; i < 14; i++) {
++                RhiBuffer *b = g_ubound[s][i];
++                if (!b || !b->cpu || (!b->changed && b->gen == g_ring_gen))
++                    continue;
++                uniform_send(b);
++                {   /* the same buffer may be bound in more than one place */
++                    uint32_t t, k;
++                    for (t = 0; t < 2; t++)
++                        for (k = 0; k < 14; k++)
++                            if (g_ubound[t][k] == b)
++                                g_udirty[t] |= 1u << k;
++                }
++            }
++    } while (gen != g_ring_gen);         /* wrapped on the way: once more */
++    for (s = 0; s < 2; s++) {
++        while (g_udirty[s]) {
++            RhiBuffer *b;
++            ID3D11Buffer *nb;
++            UINT first, count;
++            for (i = 0; !(g_udirty[s] & (1u << i)); i++)
++                ;
++            g_udirty[s] &= ~(1u << i);
++            b = g_ubound[s][i];
++            if (!b || !b->cpu)
++                continue;
++            nb = g_ring;
++            first = b->at / 16u;
++            count = ((b->desc.size + 255u) & ~255u) / 16u;
++            if (s == 0)
++                ID3D11DeviceContext1_VSSetConstantBuffers1(g_ctx1, i, 1, &nb, &first, &count);
++            else
++                ID3D11DeviceContext1_PSSetConstantBuffers1(g_ctx1, i, 1, &nb, &first, &count);
++        }
++    }
++}
++
+ static void d_buffer_destroy(RhiBuffer *b)
+ {
++    uint32_t s, i;
++    for (s = 0; s < 2; s++)
++        for (i = 0; i < 14; i++)
++            if (g_ubound[s][i] == b)
++                g_ubound[s][i] = NULL;
+     if (b->b) ID3D11Buffer_Release(b->b);
++    free(b->cpu);
++    free(b->sent);
+     free(b);
+ }
+ 
+ static void *d_buffer_map(RhiBuffer *b, uint32_t mode)
+ {
+     D3D11_MAPPED_SUBRESOURCE m;
++    if (b->cpu)
++        return b->cpu;
++    if ((b->desc.bind & RHI_BIND_UNIFORM) && mode == D3D11_MAP_WRITE_DISCARD &&
++        b->desc.size <= 65536u && uniform_ring()) {
++        b->cpu = calloc(1, b->desc.size);
++        b->sent = calloc(1, b->desc.size);
++        if (b->cpu && b->sent) {
++            b->changed = 1;
++            return b->cpu;
++        }
++        free(b->cpu);
++        free(b->sent);
++        b->cpu = b->sent = NULL;
++    }
+     if (FAILED(ID3D11DeviceContext_Map(g_ctx, (ID3D11Resource *)b->b, 0, (D3D11_MAP)mode, 0, &m)))
+         return NULL;
+     return m.pData;
+@@ -528,6 +678,11 @@ static void *d_buffer_map(RhiBuffer *b, uint32_t mode)
+ 
+ static void d_buffer_unmap(RhiBuffer *b)
+ {
++    if (b->cpu) {
++        if (!b->changed && memcmp(b->cpu, b->sent, b->desc.size) != 0)
++            b->changed = 1;
++        return;
++    }
+     ID3D11DeviceContext_Unmap(g_ctx, (ID3D11Resource *)b->b, 0);
+ }
+ 
+@@ -699,17 +854,22 @@ static void staging_release(void)
+     g_staging.tex = NULL;
+ }
+ 
+-static int d_image_copy(RhiImage *dst, RhiImage *src)
++static int image_copy_ok(const RhiImage *dst, const RhiImage *src)
+ {
+     D3D11_TEXTURE2D_DESC a, b;
+ 
+     if (!dst || !src || dst == src || dst->desc.type != RHI_IMAGE_2D ||
+         src->desc.type != RHI_IMAGE_2D)
+-        return -1;
++        return 0;
+     ID3D11Texture2D_GetDesc((ID3D11Texture2D *)dst->res, &a);
+     ID3D11Texture2D_GetDesc((ID3D11Texture2D *)src->res, &b);
+-    if (a.Width != b.Width || a.Height != b.Height || a.Format != b.Format ||
+-        a.SampleDesc.Count != 1 || b.SampleDesc.Count != 1)
++    return a.Width == b.Width && a.Height == b.Height && a.Format == b.Format &&
++           a.SampleDesc.Count == 1 && b.SampleDesc.Count == 1;
++}
++
++static int d_image_copy(RhiImage *dst, RhiImage *src)
++{
++    if (!image_copy_ok(dst, src))
+         return -1;
+     ID3D11DeviceContext_CopySubresourceRegion(g_ctx, dst->res, 0, 0, 0, 0, src->res, 0, NULL);
+     return 0;
+@@ -935,7 +1095,7 @@ static RhiShader *d_shader_create(uint32_t stage, const RhiShaderSource *src, ch
+         void *cached = NULL;
+         size_t cached_bytes = 0;
+ 
+-        if (rhi_shader_cache_get(src, D3D11_CACHE_TAG, &cached, &cached_bytes) &&
++        if (rhi_shader_cache_get(src, level10() ? "d3d11-l10-1" : D3D11_CACHE_TAG, &cached, &cached_bytes) &&
+             SUCCEEDED(D3DCreateBlob(cached_bytes, &code))) {
+             memcpy(ID3D10Blob_GetBufferPointer(code), cached, cached_bytes);
+             free(cached);
+@@ -945,7 +1105,7 @@ static RhiShader *d_shader_create(uint32_t stage, const RhiShaderSource *src, ch
+         code = NULL;
+     }
+     hr = D3DCompile(src->hlsl, (SIZE_T)src->len, src->name, src->macros ? macros : NULL, NULL,
+-                    src->entry, src->target,
++                    src->entry, shader_target(src->target),
+                     src->optimize ? D3DCOMPILE_OPTIMIZATION_LEVEL3 : 0, 0,
+                     &code, &errors);
+     if (errors) {
+@@ -958,7 +1118,7 @@ static RhiShader *d_shader_create(uint32_t stage, const RhiShaderSource *src, ch
+             snprintf(err, err_len, "D3DCompile failed (0x%08lX)", (unsigned long)hr);
+         return NULL;
+     }
+-    rhi_shader_cache_put(src, D3D11_CACHE_TAG, ID3D10Blob_GetBufferPointer(code),
++    rhi_shader_cache_put(src, level10() ? "d3d11-l10-1" : D3D11_CACHE_TAG, ID3D10Blob_GetBufferPointer(code),
+                          ID3D10Blob_GetBufferSize(code));
+ compiled:
+     s = calloc(1, sizeof *s);
+@@ -1259,6 +1419,20 @@ static void d_set_uniform_buffers(uint32_t stage, uint32_t slot, uint32_t n, Rhi
+     uint32_t i;
+ 
+     if (n > 14) n = 14;
++    if (g_ring) {
++        uint32_t w = stage == RHI_STAGE_VERTEX ? 0u : 1u;
++        int plain = 0;
++        for (i = 0; i < n && slot + i < 14u; i++) {
++            if (g_ubound[w][slot + i] != b[i]) {
++                g_ubound[w][slot + i] = b[i];
++                g_udirty[w] |= 1u << (slot + i);
++            }
++            if (!b[i] || !b[i]->cpu)
++                plain = 1;
++        }
++        if (!plain)
++            return;                      /* uniforms_flush binds them */
++    }
+     for (i = 0; i < n; i++)
+         nb[i] = b[i] ? b[i]->b : NULL;
+     if (stage == RHI_STAGE_VERTEX)
+@@ -1306,11 +1480,13 @@ static void d_set_raster_state(RhiRasterState *s)
+ 
+ static void d_draw(uint32_t n, uint32_t first)
+ {
++    uniforms_flush();
+     ID3D11DeviceContext_Draw(g_ctx, n, first);
+ }
+ 
+ static void d_draw_indexed(uint32_t n, uint32_t first, int32_t base)
+ {
++    uniforms_flush();
+     ID3D11DeviceContext_DrawIndexed(g_ctx, n, first, base);
+ }
+ 
+@@ -1413,4 +1589,504 @@ const RhiBackend rhi_d3d11_backend = {
+     d_occlusion_begin, d_occlusion_end, d_occlusion_result,
+ };
+ 
++/* ---- the context on a thread of its own -------------------------------------------
++ *
++ * RECOMP_RENDER_THREAD=1: every call that needs the immediate context is
++ * written into a ring as a function and a copy of its arguments, and a thread
++ * runs them in order. The title's thread then pays for a copy, not for the
++ * driver. Creating things needs only the device, which is free-threaded, so it
++ * stays where it was called; destroying is queued behind the last use. What
++ * must answer at once -- readbacks, a resize, an occlusion count -- waits until
++ * the thread has caught up and then runs directly. A present lets the title be
++ * one frame ahead. */
++#define TQ_SIZE  (32u * 1024u * 1024u)
++#define RHI_MAX_VIEWPORTS_SAVED 16
++#define TQ_BIG   (6u * 1024u * 1024u)
++typedef struct { void (*fn)(void *arg); uint32_t bytes, pad; } tq_cmd;   /* 16 bytes */
++
++static uint8_t          *g_tq;
++static volatile LONG64   g_tq_pub, g_tq_done;    /* bytes ever published / run */
++static LONG64            g_tq_at;                /* bytes ever written */
++static volatile LONG     g_tq_sleeping, g_tq_stop;
++static volatile LONG     g_tq_presented, g_tq_result;
++static LONG              g_tq_presents;
++static HANDLE            g_tq_event, g_tq_thread;
++static int               g_tq_maps;              /* regions handed out, not filled yet */
++static unsigned long     g_tq_syncs, g_tq_full;
++static RhiView          *g_tq_color, *g_tq_depth;
++static uint32_t          g_tq_nvp;
++static RhiViewport       g_tq_vp[RHI_MAX_VIEWPORTS_SAVED];
++
++static DWORD WINAPI tq_main(LPVOID unused)
++{
++    LONG64 at = 0;
++    (void)unused;
++    for (;;) {
++        int spin = 0;
++        while (g_tq_pub == at) {
++            if (g_tq_stop)
++                return 0;
++            if (++spin < 4000) {
++                _mm_pause();
++                continue;
++            }
++            InterlockedExchange(&g_tq_sleeping, 1);
++            if (g_tq_pub == at && !g_tq_stop)
++                WaitForSingleObject(g_tq_event, 100);
++            InterlockedExchange(&g_tq_sleeping, 0);
++            spin = 0;
++        }
++        while (at != g_tq_pub) {
++            tq_cmd *c = (tq_cmd *)(g_tq + (size_t)(at % TQ_SIZE));
++            uint32_t bytes = c->bytes;
++            if (c->fn)
++                c->fn(c + 1);
++            at += bytes;
++            g_tq_done = at;
++        }
++    }
++}
++
++static void tq_publish(void)
++{
++    if (g_tq_maps || g_tq_pub == g_tq_at)
++        return;
++    InterlockedExchange64(&g_tq_pub, g_tq_at);
++    if (g_tq_sleeping)
++        SetEvent(g_tq_event);
++}
++
++static void tq_wait(volatile LONG64 *what, LONG64 until)
++{
++    int spin = 0;
++    while (*what < until) {
++        if (++spin < 2000)
++            _mm_pause();
++        else
++            SwitchToThread();
++    }
++}
++
++static struct { const char *who; unsigned long n; } g_tq_why[24];
++static void tq_sync_for(const char *who)
++{
++    int i;
++    for (i = 0; i < 23 && g_tq_why[i].who && g_tq_why[i].who != who; i++)
++        ;
++    g_tq_why[i].who = who;
++    g_tq_why[i].n++;
++    g_tq_syncs++;
++    tq_publish();
++    tq_wait(&g_tq_done, g_tq_pub);
++}
++
++/* Room for a call's arguments, written by the caller before the next one. */
++static void *tq_add(void (*fn)(void *), size_t args)
++{
++    uint32_t bytes = (uint32_t)((sizeof(tq_cmd) + args + 15u) & ~(size_t)15u);
++    uint32_t at = (uint32_t)(g_tq_at % TQ_SIZE);
++    tq_cmd *c;
++
++    if (at + bytes > TQ_SIZE) {                  /* not split over the end */
++        uint32_t rest = TQ_SIZE - at;
++        if (g_tq_at + rest - g_tq_done > TQ_SIZE) {
++            tq_publish();
++            tq_wait(&g_tq_done, g_tq_at + rest - TQ_SIZE);
++        }
++        c = (tq_cmd *)(g_tq + at);
++        c->fn = NULL;
++        c->bytes = rest;
++        g_tq_at += rest;
++        at = 0;
++    }
++    if (g_tq_at + bytes - g_tq_done > TQ_SIZE) {
++        g_tq_full++;
++        tq_publish();
++        tq_wait(&g_tq_done, g_tq_at + bytes - TQ_SIZE);
++    }
++    c = (tq_cmd *)(g_tq + at);
++    c->fn = fn;
++    c->bytes = bytes;
++    g_tq_at += bytes;
++    return c + 1;
++}
++
++typedef struct { void *p; } a_ptr;
++#define TQ_DESTROY(name, type) \
++    static void r_##name(void *a) { d_##name((type *)((a_ptr *)a)->p); } \
++    static void t_##name(type *x) { ((a_ptr *)tq_add(r_##name, sizeof(a_ptr)))->p = x; }
++TQ_DESTROY(buffer_destroy, RhiBuffer)
++TQ_DESTROY(image_destroy, RhiImage)
++TQ_DESTROY(shader_destroy, RhiShader)
++TQ_DESTROY(vertex_layout_destroy, RhiVertexLayout)
++TQ_DESTROY(blend_state_destroy, RhiBlendState)
++TQ_DESTROY(depth_state_destroy, RhiDepthState)
++TQ_DESTROY(raster_state_destroy, RhiRasterState)
++TQ_DESTROY(sampler_destroy, RhiSampler)
++TQ_DESTROY(set_vertex_layout, RhiVertexLayout)
++TQ_DESTROY(set_raster_state, RhiRasterState)
++
++static void r_view_destroy(void *a) { d_view_destroy((RhiView *)((a_ptr *)a)->p); }
++static void t_view_destroy(RhiView *v)
++{
++    if (g_tq_color == v) g_tq_color = NULL;
++    if (g_tq_depth == v) g_tq_depth = NULL;
++    ((a_ptr *)tq_add(r_view_destroy, sizeof(a_ptr)))->p = v;
++}
++
++typedef struct { RhiBuffer *b; uint32_t mode, offset, size, pad; } a_write;
++static void r_write(void *a)
++{
++    a_write *w = (a_write *)a;
++    void *p = d_buffer_map(w->b, w->mode);
++    if (p) {
++        memcpy((char *)p + w->offset, w + 1, w->size);
++        d_buffer_unmap(w->b);
++    }
++}
++static void *tq_write(RhiBuffer *b, uint32_t mode, uint32_t offset, uint32_t size)
++{
++    a_write *w = (a_write *)tq_add(r_write, sizeof *w + size);
++    w->b = b;
++    w->mode = mode;
++    w->offset = offset;
++    w->size = size;
++    return w + 1;
++}
++static int t_buffer_write(RhiBuffer *b, uint32_t mode, uint32_t offset, const void *data, uint32_t size)
++{
++    if (size > TQ_BIG) {
++        void *p;
++        tq_sync_for(__func__);
++        if (!(p = d_buffer_map(b, mode)))
++            return -1;
++        memcpy((char *)p + offset, data, size);
++        d_buffer_unmap(b);
++        return 0;
++    }
++    memcpy(tq_write(b, mode, offset, size), data, size);
++    return 0;
++}
++static void *t_buffer_map(RhiBuffer *b, uint32_t mode)
++{
++    if (mode == D3D11_MAP_WRITE_DISCARD && b->desc.size <= TQ_BIG && !b->direct) {
++        void *p = tq_write(b, mode, 0, b->desc.size);
++        g_tq_maps++;
++        return p;
++    }
++    tq_sync_for(__func__);                           /* the title's thread has the context until unmap */
++    {
++        void *p = d_buffer_map(b, mode);
++        b->direct = p != NULL;
++        return p;
++    }
++}
++static void t_buffer_unmap(RhiBuffer *b)
++{
++    if (b->direct) {
++        b->direct = 0;
++        tq_sync_for(__func__);
++        d_buffer_unmap(b);
++        return;
++    }
++    if (g_tq_maps)
++        g_tq_maps--;
++}
++static void r_update(void *a) { a_write *w = (a_write *)a; d_buffer_update(w->b, w + 1); }
++static void t_buffer_update(RhiBuffer *b, const void *data)
++{
++    a_write *w;
++    if (b->desc.size > TQ_BIG) {
++        tq_sync_for(__func__);
++        d_buffer_update(b, data);
++        return;
++    }
++    w = (a_write *)tq_add(r_update, sizeof *w + b->desc.size);
++    w->b = b;
++    memcpy(w + 1, data, b->desc.size);
++}
++
++typedef struct { RhiImage *img; uint32_t sub, row, slice, boxed; RhiBox box; uint64_t pad; } a_image;
++static void r_image_update(void *a)
++{
++    a_image *i = (a_image *)a;
++    d_image_update(i->img, i->sub, i->boxed ? &i->box : NULL, i + 1, i->row, i->slice);
++}
++static void t_image_update(RhiImage *img, uint32_t sub, const RhiBox *box, const void *data,
++                           uint32_t row_pitch, uint32_t slice_pitch)
++{
++    uint32_t mip = sub % (img->desc.mip_levels ? img->desc.mip_levels : 1);
++    uint32_t w = img->desc.width >> mip, h = img->desc.height >> mip, z = 1;
++    uint32_t rows;
++    size_t bytes;
++    a_image *i;
++
++    if (img->desc.type == RHI_IMAGE_3D)
++        z = img->desc.depth >> mip;
++    if (box && img->desc.usage != RHI_USAGE_DYNAMIC) {
++        w = box->right - box->left;
++        h = box->bottom - box->top;
++        z = box->back - box->front;
++    }
++    if (!w) w = 1;
++    if (!h) h = 1;
++    if (!z) z = 1;
++    rows = rhi_format_rows(img->desc.format, h);
++    bytes = (size_t)(z - 1) * slice_pitch + (size_t)(rows - 1) * row_pitch +
++            rhi_format_row_pitch(img->desc.format, w);
++    if (bytes > TQ_BIG || !rhi_format_row_pitch(img->desc.format, w)) {
++        tq_sync_for(__func__);
++        d_image_update(img, sub, box, data, row_pitch, slice_pitch);
++        return;
++    }
++    /* a dynamic image copies whole rows of row_pitch: room for the last one */
++    i = (a_image *)tq_add(r_image_update, sizeof *i + bytes + row_pitch);
++    i->img = img;
++    i->sub = sub;
++    i->row = row_pitch;
++    i->slice = slice_pitch;
++    i->boxed = box != NULL;
++    if (box)
++        i->box = *box;
++    memcpy(i + 1, data, bytes);
++}
++static int t_image_readback(RhiImage *img, uint32_t sub, void *dst, uint32_t pitch)
++{
++    tq_sync_for(__func__);
++    return d_image_readback(img, sub, dst, pitch);
++}
++typedef struct { RhiImage *dst, *src; } a_copy;
++static void r_image_copy(void *a) { d_image_copy(((a_copy *)a)->dst, ((a_copy *)a)->src); }
++static int t_image_copy(RhiImage *dst, RhiImage *src)
++{
++    a_copy *c;
++    if (!image_copy_ok(dst, src))
++        return -1;
++    c = (a_copy *)tq_add(r_image_copy, sizeof *c);
++    c->dst = dst;
++    c->src = src;
++    return 0;
++}
++
++typedef struct { RhiView *c, *d; } a_target;
++static void r_target(void *a) { d_set_render_target(((a_target *)a)->c, ((a_target *)a)->d); }
++static void t_set_render_target(RhiView *color, RhiView *depth)
++{
++    a_target *t = (a_target *)tq_add(r_target, sizeof *t);
++    t->c = g_tq_color = color;
++    t->d = g_tq_depth = depth;
++}
++typedef struct { uint32_t n, pad; RhiViewport vp[RHI_MAX_VIEWPORTS_SAVED]; } a_viewports;
++static void r_viewports(void *a) { d_set_viewports(((a_viewports *)a)->n, ((a_viewports *)a)->vp); }
++static void t_set_viewports(uint32_t n, const RhiViewport *vps)
++{
++    a_viewports *v = (a_viewports *)tq_add(r_viewports, sizeof *v);
++    if (n > RHI_MAX_VIEWPORTS_SAVED)
++        n = RHI_MAX_VIEWPORTS_SAVED;
++    v->n = g_tq_nvp = n;
++    memcpy(v->vp, vps, n * sizeof *vps);
++    memcpy(g_tq_vp, vps, n * sizeof *vps);
++}
++/* What is bound is known here, so saving it asks nobody: views, not native ones. */
++static void t_output_save(RhiOutputState *s)
++{
++    s->color = g_tq_color;
++    s->depth = g_tq_depth;
++    s->viewport_count = g_tq_nvp;
++    memcpy(s->viewports, g_tq_vp, g_tq_nvp * sizeof g_tq_vp[0]);
++}
++static void t_output_restore(RhiOutputState *s)
++{
++    t_set_render_target((RhiView *)s->color, (RhiView *)s->depth);
++    if (s->viewport_count)
++        t_set_viewports(s->viewport_count, s->viewports);
++    s->color = s->depth = NULL;
++}
++static int t_output_color_is(const RhiOutputState *s, const RhiView *v) { return v && s->color == (const void *)v; }
++
++static void r_scissor(void *a) { d_set_scissor((RhiRect *)a); }
++static void t_set_scissor(const RhiRect *r) { *(RhiRect *)tq_add(r_scissor, sizeof *r) = *r; }
++
++typedef struct { void *p; uint32_t a, b, c, d; } a_bind;
++static a_bind *tq_bind(void (*fn)(void *), void *p, uint32_t a, uint32_t b, uint32_t c)
++{
++    a_bind *x = (a_bind *)tq_add(fn, sizeof *x);
++    x->p = p; x->a = a; x->b = b; x->c = c;
++    return x;
++}
++static void r_topology(void *a) { d_set_topology(((a_bind *)a)->a); }
++static void t_set_topology(uint32_t t) { tq_bind(r_topology, NULL, t, 0, 0); }
++static void r_vb(void *a) { a_bind *x = (a_bind *)a; d_set_vertex_buffer(x->a, (RhiBuffer *)x->p, x->b, x->c); }
++static void t_set_vertex_buffer(uint32_t slot, RhiBuffer *b, uint32_t stride, uint32_t offset) { tq_bind(r_vb, b, slot, stride, offset); }
++static void r_ib(void *a) { a_bind *x = (a_bind *)a; d_set_index_buffer((RhiBuffer *)x->p, x->a, x->b); }
++static void t_set_index_buffer(RhiBuffer *b, uint32_t bits, uint32_t offset) { tq_bind(r_ib, b, bits, offset, 0); }
++static void r_shader(void *a) { a_bind *x = (a_bind *)a; d_set_shader(x->a, (RhiShader *)x->p); }
++static void t_set_shader(uint32_t stage, RhiShader *s) { tq_bind(r_shader, s, stage, 0, 0); }
++static void r_depth(void *a) { a_bind *x = (a_bind *)a; d_set_depth_state((RhiDepthState *)x->p, x->a); }
++static void t_set_depth_state(RhiDepthState *s, uint32_t ref) { tq_bind(r_depth, s, ref, 0, 0); }
++
++typedef struct { uint32_t a, b, n, pad; void *p[16]; } a_list;
++static a_list *tq_list(void (*fn)(void *), uint32_t a, uint32_t b, uint32_t n, const void *p)
++{
++    a_list *l;
++    if (n > 16u) n = 16u;
++    l = (a_list *)tq_add(fn, offsetof(a_list, p) + n * sizeof(void *));
++    l->a = a; l->b = b; l->n = n;
++    memcpy(l->p, p, n * sizeof(void *));
++    return l;
++}
++static void r_uniforms(void *a) { a_list *l = (a_list *)a; d_set_uniform_buffers(l->a, l->b, l->n, (RhiBuffer *const *)l->p); }
++static void t_set_uniform_buffers(uint32_t stage, uint32_t slot, uint32_t n, RhiBuffer *const *b) { tq_list(r_uniforms, stage, slot, n, b); }
++static void r_textures(void *a) { a_list *l = (a_list *)a; d_set_textures(l->a, l->n, (RhiView *const *)l->p); }
++static void t_set_textures(uint32_t slot, uint32_t n, RhiView *const *v) { tq_list(r_textures, slot, 0, n, v); }
++static void r_samplers(void *a) { a_list *l = (a_list *)a; d_set_samplers(l->a, l->n, (RhiSampler *const *)l->p); }
++static void t_set_samplers(uint32_t slot, uint32_t n, RhiSampler *const *s) { tq_list(r_samplers, slot, 0, n, s); }
++
++typedef struct { void *p; float f[4]; uint32_t mask, set; } a_colour;
++static void r_blend(void *a) { a_colour *c = (a_colour *)a; d_set_blend_state((RhiBlendState *)c->p, c->set ? c->f : NULL, c->mask); }
++static void t_set_blend_state(RhiBlendState *s, const float *factor, uint32_t mask)
++{
++    a_colour *c = (a_colour *)tq_add(r_blend, sizeof *c);
++    c->p = s;
++    c->mask = mask;
++    c->set = factor != NULL;
++    if (factor)
++        memcpy(c->f, factor, sizeof c->f);
++}
++static void r_clear_color(void *a) { d_clear_color((RhiView *)((a_colour *)a)->p, ((a_colour *)a)->f); }
++static void t_clear_color(RhiView *v, const float *rgba)
++{
++    a_colour *c = (a_colour *)tq_add(r_clear_color, sizeof *c);
++    c->p = v;
++    memcpy(c->f, rgba, sizeof c->f);
++}
++static void r_clear_depth(void *a) { a_colour *c = (a_colour *)a; d_clear_depth((RhiView *)c->p, c->mask, c->f[0], (uint8_t)c->set); }
++static void t_clear_depth(RhiView *v, uint32_t flags, float z, uint8_t s)
++{
++    a_colour *c = (a_colour *)tq_add(r_clear_depth, sizeof *c);
++    c->p = v;
++    c->mask = flags;
++    c->f[0] = z;
++    c->set = s;
++}
++static void r_draw(void *a) { d_draw(((a_bind *)a)->a, ((a_bind *)a)->b); }
++static void t_draw(uint32_t n, uint32_t first) { tq_bind(r_draw, NULL, n, first, 0); tq_publish(); }
++static void r_draw_indexed(void *a) { a_bind *x = (a_bind *)a; d_draw_indexed(x->a, x->b, (int32_t)x->c); }
++static void t_draw_indexed(uint32_t n, uint32_t first, int32_t base) { tq_bind(r_draw_indexed, NULL, n, first, (uint32_t)base); tq_publish(); }
++
++static void r_present(void *a)
++{
++    InterlockedExchange(&g_tq_result, d_present(((a_bind *)a)->a));
++    InterlockedIncrement(&g_tq_presented);
++}
++static int32_t t_present(uint32_t interval)
++{
++    int spin = 0;
++    tq_bind(r_present, NULL, interval, 0, 0);
++    g_tq_presents++;
++    tq_publish();
++    while (g_tq_presents - g_tq_presented > 1) {
++        if (++spin < 200)
++            _mm_pause();
++        else
++            Sleep(0);
++    }
++    if ((g_tq_presents & 1023) == 0) {
++        int i;
++        fprintf(stderr, "[RHI] render thread: %ld frames, %lu waits for an answer, %lu for room:",
++                (long)g_tq_presents, g_tq_syncs, g_tq_full);
++        for (i = 0; i < 24 && g_tq_why[i].who; i++)
++            fprintf(stderr, " %s %lu", g_tq_why[i].who, g_tq_why[i].n);
++        fprintf(stderr, "\n");
++    }
++    return g_tq_result;
++}
++static int t_swapchain_resize(uint32_t w, uint32_t h)
++{
++    RhiView *was = g_present_view;
++    int r;
++    tq_sync_for(__func__);
++    r = d_swapchain_resize(w, h);
++    if (g_tq_color == was)
++        g_tq_color = g_present_view;
++    return r;
++}
++static int t_swapchain_readback(void *dst, uint32_t pitch, uint32_t *w, uint32_t *h) { tq_sync_for(__func__); return d_swapchain_readback(dst, pitch, w, h); }
++static void t_swapchain_set_vrr(int on) { tq_sync_for(__func__); d_swapchain_set_vrr(on); }
++/* The bookkeeping is done here, the query itself in its place in the queue. */
++static void r_query_begin(void *a) { ID3D11DeviceContext_Begin(g_ctx, (ID3D11Asynchronous *)((a_ptr *)a)->p); }
++static void r_query_end(void *a) { ID3D11DeviceContext_End(g_ctx, (ID3D11Asynchronous *)((a_ptr *)a)->p); }
++static int t_occlusion_begin(void)
++{
++    uint32_t i = g_occl_next % OCCL_SLOTS;
++    if (!g_occl[i]) {
++        D3D11_QUERY_DESC qd;
++        memset(&qd, 0, sizeof qd);
++        qd.Query = D3D11_QUERY_OCCLUSION;
++        if (FAILED(ID3D11Device_CreateQuery(g_dev, &qd, &g_occl[i])))
++            return -1;
++    }
++    g_occl_next++;
++    g_occl_uses[i]++;
++    ((a_ptr *)tq_add(r_query_begin, sizeof(a_ptr)))->p = g_occl[i];
++    g_occl_open = (int)i;
++    return 0;
++}
++static void t_occlusion_end(RhiOcclusion *out)
++{
++    if (g_occl_open < 0)
++        return;
++    ((a_ptr *)tq_add(r_query_end, sizeof(a_ptr)))->p = g_occl[g_occl_open];
++    out->first = (uint32_t)g_occl_open;
++    out->count = 1;
++    out->generation = g_occl_uses[g_occl_open];
++    g_occl_open = -1;
++}
++static int t_occlusion_result(const RhiOcclusion *o, uint64_t *n) { tq_sync_for(__func__); return d_occlusion_result(o, n); }
++static void t_device_destroy(void)
++{
++    tq_sync_for(__func__);
++    g_tq_stop = 1;
++    SetEvent(g_tq_event);
++    WaitForSingleObject(g_tq_thread, 2000);
++    d_device_destroy();
++}
++
++static const RhiBackend g_threaded = {
++    "d3d11",
++    d_device_create, t_device_destroy, d_device_ready, d_swapchain_view, t_swapchain_resize,
++    t_present, t_swapchain_readback, t_swapchain_set_vrr,
++    d_buffer_create, t_buffer_destroy, t_buffer_map, t_buffer_unmap, t_buffer_update,
++    d_image_create, d_image_retain, t_image_destroy, d_image_get_desc, t_image_update, t_image_readback,
++    d_view_create, t_view_destroy, d_view_image,
++    d_sample_count_supported,
++    d_shader_create, t_shader_destroy, d_vertex_layout_create, t_vertex_layout_destroy,
++    d_blend_state_create, d_depth_state_create, d_raster_state_create, d_sampler_create,
++    t_blend_state_destroy, t_depth_state_destroy, t_raster_state_destroy, t_sampler_destroy,
++    t_set_render_target, t_output_save, t_output_restore, t_output_color_is, t_set_viewports, t_set_scissor,
++    t_set_topology, t_set_vertex_layout, t_set_vertex_buffer, t_set_index_buffer, t_set_shader,
++    t_set_uniform_buffers, t_set_textures, t_set_samplers, t_set_blend_state, t_set_depth_state,
++    t_set_raster_state, t_draw, t_draw_indexed, t_clear_color, t_clear_depth,
++    t_image_copy,
++    t_occlusion_begin, t_occlusion_end, t_occlusion_result,
++    t_buffer_write,
++};
++
++const RhiBackend *rhi_d3d11_start_thread(void)
++{
++    const char *e = getenv("RECOMP_RENDER_THREAD");
++
++    if (!e || *e != '1' || g_tq)
++        return g_tq ? &g_threaded : NULL;
++    g_tq = (uint8_t *)VirtualAlloc(NULL, TQ_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
++    g_tq_event = CreateEventW(NULL, FALSE, FALSE, NULL);
++    if (g_tq && g_tq_event)
++        g_tq_thread = CreateThread(NULL, 0, tq_main, NULL, 0, NULL);
++    if (!g_tq_thread)
++        return NULL;
++    SetThreadPriority(g_tq_thread, THREAD_PRIORITY_ABOVE_NORMAL);
++    fprintf(stderr, "[RHI] render thread: on\n");
++    return &g_threaded;
++}
++
+ #endif /* _WIN32 */
+diff --git a/xboxrecomp/src/hle/hle_d3d8.c b/xboxrecomp/src/hle/hle_d3d8.c
+index 053f19d..b992032 100644
+--- a/xboxrecomp/src/hle/hle_d3d8.c
++++ b/xboxrecomp/src/hle/hle_d3d8.c
+@@ -2823,6 +2823,7 @@ static void swap_timing_report(void)
+         return;
+     QueryPerformanceFrequency(&qpf);
+     ms = 1000.0 / (double)qpf.QuadPart / (double)g_swap_timed;
++    fprintf(stderr, "[HLE-D3D8] x87 control word 0x%04X\n", g_fp_control_word);
+     fprintf(stderr, "[HLE-D3D8] swap timing over %lu frames: gate wait %.2f ms, "
+             "title's Swap %.2f ms, rest of frame %.2f ms (per frame)\n",
+             g_swap_timed, (double)g_swap_gate_ticks * ms,
+@@ -4360,6 +4361,58 @@ static int draw_registers(uint32_t xpt, uint32_t nverts, const float (*verts)[16
+     return 1;
+ }
+ 
++/* The registers the program of the walk's next draw reads; 0 when no host
++ * program would draw it. */
++uint32_t hle_d3d8_draw_reads(void)
++{
++    int slot = g_pushed_active && g_pushed_entry >= 0 ? g_pushed_entry
++             : g_shadow_vs_is_program && g_shadow_vs_kind == SHADER_HOST_PROGRAM ? g_shadow_vs_slot
++             : -1;
++    return g_shadow && slot >= 0 ? d3d8_vsh_inputs_read(g_programs[slot].host) : 0u;
++}
++
++/* hle_d3d8_draw_registers for vertices in a layout of the caller's own, which
++ * holds only the registers in `in`; the program takes any other it reads from
++ * the current values. */
++int hle_d3d8_draw_layout(uint32_t xpt, uint32_t nverts, const void *verts, uint32_t stride,
++                         const D3D8VshInput *in, int n, const uint16_t *idx, uint32_t nidx)
++{
++    struct shadow_program *p, saved;
++    PushedProgramSave s;
++    uint32_t fed = 0, reads = hle_d3d8_draw_reads();
++    int i, drawn = 0;
++
++    pushed_program_begin(&s);
++    if (g_shadow && g_shadow_vs_is_program && g_shadow_vs_kind == SHADER_HOST_PROGRAM &&
++        g_shadow_vs_slot >= 0) {
++        p = &g_programs[g_shadow_vs_slot];
++        if (SUCCEEDED(host_vsh_set_declaration(p->host, in, n))) {
++            for (i = 0; i < n; i++)
++                fed |= 1u << in[i].reg;
++            for (i = 0; i < 16; i++)
++                if (reads & ~fed & (1u << i))
++                    host_vsh_set_vertex_data(i, g_inline_cur[i]);
++            saved = *p;
++            p->has_declaration = 1;
++            p->extent = stride;
++            p->packed_count = 0;
++            p->other_streams = 0;
++            p->expanded_bytes = 0;
++            p->base_stream = 0;
++            if (idx)
++                hle_d3d8_shadow_draw_indexed(xpt, nidx, idx, verts, stride, 0);
++            else
++                hle_d3d8_shadow_draw(xpt, nverts, verts, stride, 0);
++            *p = saved;
++            if (saved.has_declaration)
++                shadow_read_declaration(g_shadow_vs_slot, g_shadow_vs);
++            drawn = 1;
++        }
++    }
++    pushed_program_end(&s);
++    return drawn;
++}
++
+ /* The current value of each input register (SET_VERTEX_DATA* outside a
+  * begin/end pair, g_inline_cur): what a program reads from a register no
+  * array feeds. */
+diff --git a/xboxrecomp/src/hle/hle_d3d8_texture.c b/xboxrecomp/src/hle/hle_d3d8_texture.c
+index fb4e43a..f70e0f2 100644
+--- a/xboxrecomp/src/hle/hle_d3d8_texture.c
++++ b/xboxrecomp/src/hle/hle_d3d8_texture.c
+@@ -106,6 +106,43 @@ typedef struct {
+ static texture_entry g_textures[TEXTURE_CACHE];
+ static int           g_texture_count;
+ 
++/* Shortcuts through the table, which is hundreds of entries and searched at
++ * every bind. Both only say where to look: what they name is tested again. */
++static unsigned long g_rendered_gen;     /* grows when an entry becomes rendered */
++static int g_rendered_at[sizeof g_textures / sizeof g_textures[0]];
++
++static int rendered_list(void)           /* entries drawn into, in table order */
++{
++    static unsigned long gen = (unsigned long)-1;
++    static int count = -1, n;
++    int i;
++
++    if (gen != g_rendered_gen || count != g_texture_count) {
++        for (i = n = 0; i < g_texture_count; i++)
++            if (g_textures[i].rendered)
++                g_rendered_at[n++] = i;
++        gen = g_rendered_gen;
++        count = g_texture_count;
++    }
++    return n;
++}
++
++static texture_entry *entry_of(const IDirect3DTexture8 *host)
++{
++    static int memo[256];
++    int *at = &memo[((uintptr_t)host >> 5 ^ (uintptr_t)host >> 13) & 255u], i;
++
++    if (*at < g_texture_count && g_textures[*at].host == host)
++        return &g_textures[*at];
++    for (i = 0; i < g_texture_count; i++)
++        if (g_textures[i].host == host) {
++            *at = i;
++            return &g_textures[i];
++        }
++    return NULL;
++}
++
++
+ /* A memo in front of the lookup by identity (va, data, format, size): with
+  * the cache full, scanning 512 entries at every bind was TimeSplitters 2's
+  * largest host-side cost. A memo holds only while g_tex_gen is what it was
+@@ -805,7 +842,7 @@ static IDirect3DTexture8 *framebuffer_texture(IDirect3DDevice8 *dev, uint32_t va
+             return NULL;
+         }
+         e->va = va;
+-        e->rendered = 1;
++        e->rendered = 1; g_rendered_gen++;
+         e->framebuffer = source;
+         fprintf(stderr, "[HLE-D3D8] the title binds its own %s as a texture "
+                 "0x%08X (%ux%u, format 0x%02X, data 0x%08X); filling it from the "
+@@ -1638,7 +1675,7 @@ IDirect3DTexture8 *hle_d3d8_render_texture(IDirect3DDevice8 *dev, uint32_t va)
+     e->data = data;
+     e->format = format;
+     e->size = size;
+-    e->rendered = 1;
++    e->rendered = 1; g_rendered_gen++;
+     e->checked_swap = e->used_swap = now;
+     fprintf(stderr, "[HLE-D3D8] shadow render target texture 0x%08X: format 0x%02X "
+             "%ux%u, %u level(s)\n", va, t.fmt, t.width, t.height, t.levels);
+@@ -1697,7 +1734,7 @@ IDirect3DTexture8 *hle_d3d8_render_surface(IDirect3DDevice8 *dev, uint32_t surfa
+     e->data = data;
+     e->format = format;
+     e->size = size;
+-    e->rendered = 1;
++    e->rendered = 1; g_rendered_gen++;
+     e->checked_swap = e->used_swap = e->drawn_swap = now;
+     fprintf(stderr, "[HLE-D3D8] shadow render target surface 0x%08X: format 0x%02X %ux%u "
+             "at 0x%08X, sampled by any texture over that memory\n",
+@@ -1709,10 +1746,10 @@ IDirect3DTexture8 *hle_d3d8_render_surface(IDirect3DDevice8 *dev, uint32_t surfa
+ static void rendered_surface_drawn(uint32_t data, uint32_t format, uint32_t size,
+                                    unsigned long now)
+ {
+-    int i;
++    int i, k, n = rendered_list();
+ 
+-    for (i = 0; i < g_texture_count; i++) {
+-        texture_entry *c = &g_textures[i];
++    for (k = 0; k < n; k++) {
++        texture_entry *c = &g_textures[i = g_rendered_at[k]];
+         if (c->host && c->rendered && c->va == 0 && c->data == data &&
+             same_pixels(c->format, c->size, format, size))
+             c->drawn_swap = now;
+@@ -1724,10 +1761,10 @@ static void rendered_surface_drawn(uint32_t data, uint32_t format, uint32_t size
+ static int rendered_surface_recent(uint32_t data, uint32_t format, uint32_t size,
+                                    unsigned long now)
+ {
+-    int i;
++    int i, k, n = rendered_list();
+ 
+-    for (i = 0; i < g_texture_count; i++) {
+-        texture_entry *c = &g_textures[i];
++    for (k = 0; k < n; k++) {
++        texture_entry *c = &g_textures[i = g_rendered_at[k]];
+         if (c->host && c->rendered && c->va == 0 && c->data == data &&
+             same_pixels(c->format, c->size, format, size))
+             return now - c->drawn_swap <= 2u;
+@@ -1740,10 +1777,10 @@ static int rendered_surface_recent(uint32_t data, uint32_t format, uint32_t size
+ static IDirect3DTexture8 *rendered_surface_for(uint32_t data, uint32_t format, uint32_t size,
+                                                unsigned long now)
+ {
+-    int i;
++    int i, k, n = rendered_list();
+ 
+-    for (i = 0; i < g_texture_count; i++) {
+-        texture_entry *c = &g_textures[i];
++    for (k = 0; k < n; k++) {
++        texture_entry *c = &g_textures[i = g_rendered_at[k]];
+         if (c->host && c->rendered && c->va == 0 && c->data == data &&
+             same_pixels(c->format, c->size, format, size)) {
+             c->used_swap = now;
+@@ -2039,12 +2076,27 @@ void hle_d3d8_texture_by_state(uint32_t stage, uint32_t data, uint32_t format)
+ 
+         if (!hle_d3d8_shadow_device() || stage >= 4u)
+             return;
+-        for (i = 0; i < g_texture_count; i++) {
++        /* The entry found last time for this pair first: still right while it
++         * passes the same tests. */
++        static struct { uint32_t data, format; int at; } memo[256];
++        uint32_t slot = ((data >> 7) ^ (data >> 15) ^ format ^ (format >> 16)) & 255u;
++        if (memo[slot].data == data && memo[slot].format == format && data &&
++            memo[slot].at < g_texture_count) {
++            texture_entry *c = &g_textures[memo[slot].at];
++            if (c->host && c->va && !is_synth(c->va) && c->data == data &&
++                c->format == format &&
++                HLE_MEM32(c->va + 4) == data && HLE_MEM32(c->va + 12) == format)
++                va = c->va;
++        }
++        for (i = 0; !va && i < g_texture_count; i++) {
+             texture_entry *c = &g_textures[i];
+             if (c->host && c->va && !is_synth(c->va) && c->data == data &&
+                 c->format == format &&
+                 HLE_MEM32(c->va + 4) == data && HLE_MEM32(c->va + 12) == format) {
+                 va = c->va;
++                memo[slot].data = data;
++                memo[slot].format = format;
++                memo[slot].at = i;
+                 break;
+             }
+         }
+@@ -2141,25 +2193,13 @@ static void shadow_set_texture(uint32_t stage, uint32_t texture)
+         hle_d3d8_note_stage_texels(stage, texture ? obj_field(texture, 4) & 0x0FFFFFFFu : 0u);
+         g_bound[stage] = host;
+         g_bound_entry[stage] = NULL;
+-        {
+-            int i;
+-            for (i = 0; host && i < g_texture_count; i++)
+-                if (g_textures[i].host == host) {
+-                    g_bound_entry[stage] = &g_textures[i];
+-                    break;
+-                }
+-        }
++        if (host)
++            g_bound_entry[stage] = entry_of(host);
+         if (stage == 0) {
+             /* Whether this draw is one of the title's full-screen passes over
+              * its own frame. Nothing else binds the frame buffer as stage 0,
+              * so it identifies them without matching a shader or a size. */
+-            int i;
+-            g_stage0_framebuffer = 0;
+-            for (i = 0; host && i < g_texture_count; i++)
+-                if (g_textures[i].host == host && g_textures[i].framebuffer == FB_SCREEN) {
+-                    g_stage0_framebuffer = 1;
+-                    break;
+-                }
++            g_stage0_framebuffer = g_bound_entry[0] && g_bound_entry[0]->framebuffer == FB_SCREEN;
+         }
+         /* The host pixel shader samples every stage whatever its operation
+          * (d3d8_shaders.c), and an unbound D3D11 slot reads as zero, so a
+diff --git a/xboxrecomp/src/hle/hle_d3d8_vertex.c b/xboxrecomp/src/hle/hle_d3d8_vertex.c
+index 793ee1f..a9361f6 100644
+--- a/xboxrecomp/src/hle/hle_d3d8_vertex.c
++++ b/xboxrecomp/src/hle/hle_d3d8_vertex.c
+@@ -38,6 +38,8 @@
+  * the XDK biases it itself, so the replacement at the bottom of this file
+  * adds 96 to reach the same range the fastcall ones already arrive in.
+  */
++#include <emmintrin.h>
++#include <malloc.h>
+ #include "platform/xbox_winnt.h"
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -643,10 +645,20 @@ static void w_convert(uint32_t fmt, const uint8_t *src, float out[4])
+ /* `vertices` vertices from `first` as sixteen input registers, from the walk's
+  * arrays (or the packed inline vertices when `inl`). NULL when an array cannot
+  * be read. */
++/* One vertex attribute's source, and how to turn it into four floats. */
++typedef struct { const uint8_t *src; uint32_t stride, fmt, kind; } w_attr;
++enum { W_CURRENT, W_F1, W_F2, W_F3, W_F4, W_D3DCOLOR, W_UB4, W_CMP, W_S2, W_S4,
++       W_N2, W_N4, W_S3, W_N3, W_UB3, W_OTHER };
++
++/* The result lives until the next call: the biggest draws are megabytes, and
++ * a malloc of that size is a trip to the kernel and a page fault per 4 KB. */
+ static float (*w_gather_regs(uint32_t first, uint32_t vertices, const uint8_t *inl,
+                              uint32_t inl_bytes))[16][4]
+ {
+-    float (*out)[16][4], cur[16][4];
++    static float (*out)[16][4];
++    static uint32_t have;
++    float cur[16][4];
++    w_attr a[16];
+     uint32_t i, v, packed = 0, at[16];
+ 
+     if (!vertices)
+@@ -658,33 +670,271 @@ static float (*w_gather_regs(uint32_t first, uint32_t vertices, const uint8_t *i
+     }
+     if (inl && (!packed || (uint64_t)(first + vertices) * packed > inl_bytes))
+         return NULL;
+-    out = malloc((size_t)vertices * sizeof *out);
+-    if (!out)
+-        return NULL;
++    if (vertices > have) {
++        _aligned_free(out);
++        have = vertices + vertices / 2u + 1024u;
++        out = _aligned_malloc((size_t)have * sizeof *out, 64);
++        if (!out) {
++            have = 0;
++            return NULL;
++        }
++    }
+     hle_d3d8_current_registers(cur);
+-    for (v = 0; v < vertices; v++)
+-        memcpy(out[v], cur, sizeof cur);
+     for (i = 0; i < 16u; i++) {
+         uint32_t fmt = g_w_fmt[i], stride = fmt >> 8, size;
+         uint32_t va = (g_w_off[i] & 0x7FFFFFFFu) | CONTIG_BASE;
+ 
++        a[i].kind = W_CURRENT;
++        a[i].src = (const uint8_t *)cur[i];
++        a[i].stride = 0;
++        a[i].fmt = fmt;
+         if (!(g_w_known & (1u << i)) || !(fmt & 0xF0u) || !(size = vsdt_bytes(fmt & 0xFFu)))
+             continue;
+         if (inl) {
+-            for (v = 0; v < vertices; v++)
+-                w_convert(fmt, inl + (size_t)(first + v) * packed + at[i], out[v][i]);
+-            continue;
++            a[i].src = inl + (size_t)first * packed + at[i];
++            a[i].stride = packed;
++        } else {
++            if (!guest_readable(va, (uint64_t)(first + vertices - 1u) * stride + size))
++                return NULL;
++            a[i].src = (const uint8_t *)HLE_PTR(va + first * stride);
++            a[i].stride = stride;
+         }
+-        if (!guest_readable(va, (uint64_t)(first + vertices - 1u) * stride + size)) {
+-            free(out);
+-            return NULL;
++        switch (fmt & 0xFFu) {
++        case 0x12: a[i].kind = W_F1; break;
++        case 0x22: a[i].kind = W_F2; break;
++        case 0x32: a[i].kind = W_F3; break;
++        case 0x42: a[i].kind = W_F4; break;
++        case 0x40: a[i].kind = W_D3DCOLOR; break;
++        case 0x44: a[i].kind = W_UB4; break;
++        case 0x16: a[i].kind = W_CMP; break;
++        case 0x25: a[i].kind = W_S2; break;
++        case 0x45: a[i].kind = W_S4; break;
++        case 0x21: a[i].kind = W_N2; break;
++        case 0x41: a[i].kind = W_N4; break;
++        default:   a[i].kind = W_OTHER; break;
++        }
++    }
++    {
++        const __m128 w1 = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f), by255 = _mm_set1_ps(255.0f);
++        const __m128i zero = _mm_setzero_si128();
++
++        for (v = 0; v < vertices; v++) {
++            float (*o)[4] = out[v];
++            for (i = 0; i < 16u; i++) {
++                const uint8_t *s = a[i].src;
++                __m128 x;
++                a[i].src = s + a[i].stride;
++                switch (a[i].kind) {
++                case W_CURRENT:
++                case W_F4: x = _mm_loadu_ps((const float *)s); break;
++                case W_F1: x = _mm_or_ps(_mm_load_ss((const float *)s), w1); break;
++                case W_F2: x = _mm_or_ps(_mm_castpd_ps(_mm_load_sd((const double *)s)), w1); break;
++                case W_F3: x = _mm_or_ps(_mm_movelh_ps(_mm_castpd_ps(_mm_load_sd((const double *)s)),
++                                                       _mm_load_ss((const float *)s + 2)), w1); break;
++                case W_D3DCOLOR:
++                case W_UB4: {
++                    __m128i b = _mm_cvtsi32_si128(*(const int *)s);
++                    b = _mm_unpacklo_epi16(_mm_unpacklo_epi8(b, zero), zero);
++                    if (a[i].kind == W_D3DCOLOR)
++                        b = _mm_shuffle_epi32(b, _MM_SHUFFLE(3, 0, 1, 2));
++                    x = _mm_div_ps(_mm_cvtepi32_ps(b), by255);
++                    break;
++                }
++                case W_CMP: {                /* 11:11:10, signed */
++                    int w = *(const int *)s;
++                    __m128i b = _mm_setr_epi32((int)((unsigned)w << 21) >> 21,
++                                               (int)((unsigned)w << 10) >> 21, w >> 22, 1);
++                    x = _mm_div_ps(_mm_cvtepi32_ps(b), _mm_setr_ps(1023.0f, 1023.0f, 511.0f, 1.0f));
++                    break;
++                }
++                case W_S2:
++                case W_N2:
++                case W_S4:
++                case W_N4: {
++                    int four = a[i].kind == W_S4 || a[i].kind == W_N4;
++                    __m128i b = four ? _mm_loadl_epi64((const __m128i *)s)
++                                     : _mm_cvtsi32_si128(*(const int *)s);
++                    x = _mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpacklo_epi16(b, b), 16));
++                    if (a[i].kind == W_N2 || a[i].kind == W_N4) {   /* /32767, or /32768 below zero */
++                        __m128 neg = _mm_cmplt_ps(x, _mm_setzero_ps());
++                        x = _mm_div_ps(x, _mm_or_ps(_mm_and_ps(neg, _mm_set1_ps(32768.0f)),
++                                                    _mm_andnot_ps(neg, _mm_set1_ps(32767.0f))));
++                    }
++                    if (!four)
++                        x = _mm_or_ps(x, w1);
++                    break;
++                }
++                default:
++                    w_convert(a[i].fmt, s, o[i]);
++                    continue;
++                }
++                _mm_store_ps(o[i], x);
++            }
+         }
+-        for (v = 0; v < vertices; v++)
+-            w_convert(fmt, (const uint8_t *)HLE_PTR(va + (first + v) * stride), out[v][i]);
+     }
+     return out;
+ }
+ 
++uint32_t hle_d3d8_draw_reads(void);
++int hle_d3d8_draw_layout(uint32_t xpt, uint32_t nverts, const void *verts, uint32_t stride,
++                         const D3D8VshInput *in, int n, const uint16_t *idx, uint32_t nidx);
++
++/* The walk's draw with its vertices as they lie in guest memory: the host reads
++ * most NV2A formats itself, so arrays interleaved in one vertex are handed over
++ * as they are, and others are packed, only the registers the program reads,
++ * instead of all sixteen as float4 (256 bytes a vertex). 1 when drawn, 0 for
++ * the caller to go the general way. RECOMP_NATIVE_VERTICES=0 turns it off. */
++static unsigned long g_w_raw, g_w_packed;
++
++static int w_draw_native(uint32_t first, uint32_t vertices, const uint16_t *idx, uint32_t nidx)
++{
++    static int on = -1;
++    static uint8_t *buf;
++    static size_t have;
++    struct { const uint8_t *src; uint32_t stride, bytes, kind; } a[16];
++    D3D8VshInput in[16];
++    uint32_t reads, r, k, n = 0, lo = 0xFFFFFFFFu, hi = 0, stride = 0, out = 0, v;
++    int raw = 1;
++
++    if (on < 0)
++        on = xbox_EnvSwitch("RECOMP_NATIVE_VERTICES", 1);
++    if (!on || !vertices || !(reads = hle_d3d8_draw_reads()))
++        return 0;
++    for (r = 0; r < 16u; r++) {
++        uint32_t fmt = g_w_fmt[r], va = (g_w_off[r] & 0x7FFFFFFFu) | CONTIG_BASE, size;
++        RhiFormat f;
++
++        if (!(reads & (1u << r)) || !(g_w_known & (1u << r)) || !(fmt & 0xF0u) ||
++            !(size = vsdt_bytes(fmt & 0xFFu)))
++            continue;
++        a[n].kind = 0;
++        a[n].bytes = size;
++        switch (fmt & 0xFFu) {
++        case 0x12: f = RHI_FORMAT_R32_FLOAT; break;
++        case 0x22: f = RHI_FORMAT_R32G32_FLOAT; break;
++        case 0x32: f = RHI_FORMAT_R32G32B32_FLOAT; break;
++        case 0x42: f = RHI_FORMAT_R32G32B32A32_FLOAT; break;
++        case 0x40: f = RHI_FORMAT_B8G8R8A8_UNORM; break;
++        case 0x44: f = RHI_FORMAT_R8G8B8A8_UNORM; break;
++        case 0x21: f = RHI_FORMAT_R16G16_SNORM; break;
++        case 0x41: f = RHI_FORMAT_R16G16B16A16_SNORM; break;
++        case 0x16: f = RHI_FORMAT_R32G32B32_FLOAT; a[n].kind = W_CMP; a[n].bytes = 12u; break;
++        case 0x25: f = RHI_FORMAT_R32G32_FLOAT; a[n].kind = W_S2; a[n].bytes = 8u; break;
++        case 0x45: f = RHI_FORMAT_R32G32B32A32_FLOAT; a[n].kind = W_S4; a[n].bytes = 16u; break;
++        case 0x35: f = RHI_FORMAT_R32G32B32_FLOAT; a[n].kind = W_S3; a[n].bytes = 12u; break;
++        case 0x31: f = RHI_FORMAT_R32G32B32_FLOAT; a[n].kind = W_N3; a[n].bytes = 12u; break;
++        case 0x34: f = RHI_FORMAT_R8G8B8A8_UNORM; a[n].kind = W_UB3; a[n].bytes = 4u; break;
++        default: {
++            static uint32_t said;
++            if (said++ < 4)
++                fprintf(stderr, "[HLE-D3D8] v%u format 0x%X is not read in place\n", r, fmt);
++            return 0;
++        }
++        }
++        /* the screen-extent tests read the position as floats */
++        if (r == 0 && !a[n].kind && (fmt & 0xFu) != 2u) {
++            static uint32_t said;
++            if (said++ < 4)
++                fprintf(stderr, "[HLE-D3D8] a position of format 0x%X is not read in place\n", fmt);
++            return 0;
++        }
++        a[n].stride = fmt >> 8;
++        if (!guest_readable(va, (uint64_t)(first + vertices - 1u) * a[n].stride + size))
++            return 0;
++        a[n].src = (const uint8_t *)HLE_PTR(va + first * a[n].stride);
++        if (a[n].kind || (n && a[n].stride != a[0].stride))
++            raw = 0;
++        if (va < lo) lo = va;
++        if (va + size > hi) hi = va + size;
++        in[n].reg = (int)r;
++        in[n].format = f;
++        in[n].offset = va;                       /* from lo, below */
++        n++;
++    }
++    if (!n)
++        return 0;
++    if (raw) {
++        stride = a[0].stride;
++        if (!stride || (stride & 3u) || stride > 2048u || hi - lo > stride)
++            raw = 0;
++        for (k = 0; k < n; k++)
++            if ((in[k].offset - lo) & 3u)
++                raw = 0;
++    }
++    if (raw) {
++        /* the last vertex is read whole */
++        if (!guest_readable(lo, (uint64_t)(first + vertices) * stride))
++            return 0;
++        for (k = 0; k < n; k++)
++            in[k].offset -= lo;
++        g_w_raw++;
++        return hle_d3d8_draw_layout(g_w_prim, vertices, HLE_PTR(lo + first * stride), stride,
++                                    in, (int)n, idx, nidx);
++    }
++    for (k = 0; k < n; k++) {
++        in[k].offset = out;
++        out += a[k].bytes;
++    }
++    if ((size_t)vertices * out + 16u > have) {
++        free(buf);
++        have = (size_t)vertices * out * 3u / 2u + 65536u;
++        buf = (uint8_t *)malloc(have);
++        if (!buf) {
++            have = 0;
++            return 0;
++        }
++    }
++    for (k = 0; k < n; k++) {
++        const uint8_t *s = a[k].src;
++        uint8_t *d = buf + in[k].offset;
++        uint32_t st = a[k].stride;
++
++#define W_EACH(body) for (v = 0; v < vertices; v++, s += st, d += out) { body; } break
++        switch (a[k].kind) {
++        case W_CMP: {
++            const __m128 scale = _mm_setr_ps(1.0f / 1023.0f, 1.0f / 1023.0f, 1.0f / 511.0f, 0.0f);
++            W_EACH(
++                int w = *(const int *)s;
++                __m128 x = _mm_mul_ps(_mm_cvtepi32_ps(_mm_setr_epi32(
++                    (int)((unsigned)w << 21) >> 21, (int)((unsigned)w << 10) >> 21, w >> 22, 0)), scale);
++                _mm_storel_pi((__m64 *)d, x);
++                _mm_store_ss((float *)(d + 8), _mm_movehl_ps(x, x)));
++        }
++        case W_S2:
++            W_EACH(
++                __m128i b = _mm_cvtsi32_si128(*(const int *)s);
++                _mm_storel_pi((__m64 *)d, _mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpacklo_epi16(b, b), 16))));
++        case W_S3:
++        case W_N3: {
++            const __m128 scale = _mm_set1_ps(a[k].kind == W_N3 ? 1.0f / 32767.0f : 1.0f);
++            W_EACH(
++                __m128i b = _mm_insert_epi16(_mm_cvtsi32_si128(*(const int *)s),
++                                             *(const uint16_t *)(s + 4), 2);
++                __m128 x = _mm_mul_ps(_mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpacklo_epi16(b, b), 16)), scale);
++                _mm_storel_pi((__m64 *)d, x);
++                _mm_store_ss((float *)(d + 8), _mm_movehl_ps(x, x)));
++        }
++        case W_UB3:
++            W_EACH(*(uint32_t *)d = *(const uint16_t *)s | (uint32_t)s[2] << 16 | 0xFF000000u);
++        case W_S4:
++            W_EACH(
++                __m128i b = _mm_loadl_epi64((const __m128i *)s);
++                _mm_storeu_ps((float *)d, _mm_cvtepi32_ps(_mm_srai_epi32(_mm_unpacklo_epi16(b, b), 16))));
++        default:
++            switch (a[k].bytes) {
++            case 4:  W_EACH(*(uint32_t *)d = *(const uint32_t *)s);
++            case 8:  W_EACH(*(uint64_t *)d = *(const uint64_t *)s);
++            case 12: W_EACH(*(uint64_t *)d = *(const uint64_t *)s;
++                            *(uint32_t *)(d + 8) = *(const uint32_t *)(s + 8));
++            default: W_EACH(_mm_storeu_si128((__m128i *)d, _mm_loadu_si128((const __m128i *)s)));
++            }
++        }
++#undef W_EACH
++    }
++    g_w_packed++;
++    return hle_d3d8_draw_layout(g_w_prim, vertices, buf, out, in, (int)n, idx, nidx);
++}
++
+ static void w_group_end(void)
+ {
+     uint32_t stride, i, lo = 0xFFFFFFFFu, hi = 0;
+@@ -733,17 +983,25 @@ static void w_group_end(void)
+             return;
+         }
+         {   /* under a vertex program: the registers, as the NV2A reads them */
+-            float (*regs)[16][4] = w_gather_regs(lo, hi - lo + 1u, NULL, 0);
+-            uint16_t *rb = regs ? (uint16_t *)malloc((size_t)g_w_nidx * sizeof *rb) : NULL;
++            static uint16_t *rb;
++            static uint32_t rb_have;
++            float (*regs)[16][4];
+             int drawn = 0;
++            if (g_w_nidx > rb_have) {
++                free(rb);
++                rb_have = g_w_nidx * 2u + 4096u;
++                rb = (uint16_t *)malloc((size_t)rb_have * sizeof *rb);
++                if (!rb)
++                    rb_have = 0;
++            }
+             if (rb) {
+                 for (i = 0; i < g_w_nidx; i++)
+                     rb[i] = (uint16_t)(g_w_idx[i] - lo);
+-                drawn = hle_d3d8_draw_registers(g_w_prim, hi - lo + 1u,
+-                                                (const float (*)[16][4])regs, rb, g_w_nidx);
++                drawn = w_draw_native(lo, hi - lo + 1u, rb, g_w_nidx);
++                if (!drawn && (regs = w_gather_regs(lo, hi - lo + 1u, NULL, 0)) != NULL)
++                    drawn = hle_d3d8_draw_registers(g_w_prim, hi - lo + 1u,
++                                                    (const float (*)[16][4])regs, rb, g_w_nidx);
+             }
+-            free(rb);
+-            free(regs);
+             if (drawn) {
+                 g_w_draws++;
+                 return;
+@@ -775,7 +1033,6 @@ static void w_group_end(void)
+                                                  (const uint8_t *)g_w_inl, g_w_ninl * 4u);
+             int drawn = regs && hle_d3d8_draw_registers(g_w_prim, g_w_ninl * 4u / packed,
+                                                         (const float (*)[16][4])regs, NULL, 0);
+-            free(regs);
+             if (drawn) {
+                 g_w_draws++;
+                 return;
+@@ -833,7 +1090,8 @@ static void pb_array_begin_end(uint32_t v)
+         g_w_nidx = g_w_ninl = 0;
+         if (g_w_draws && (g_w_draws == 1 || (g_w_draws % 50000u) == 0))
+             fprintf(stderr, "[HLE-D3D8] push buffer array draws: %lu drawn, %lu not "
+-                    "(no declaration or layout to read them by)\n", g_w_draws, g_w_failed);
++                    "(no declaration or layout to read them by); %lu read in place, %lu packed\n",
++                    g_w_draws, g_w_failed, g_w_raw, g_w_packed);
+     }
+ }
+ 
+@@ -901,7 +1159,7 @@ void hle_d3d8_push_constants_sync(void)
+ {
+     uint32_t device, put, va, ret = 0, words = 0;
+     int jumps = 0;
+-    int inl = hle_d3d8_pb_inline_on();
++    int inl = hle_d3d8_pb_inline_on(), tracing;
+     /* Not re-entrant: an immediate-mode draw from the walk goes through
+      * hle_d3d8_shadow_draw, which syncs before drawing. The walk in progress
+      * is already applying everything in order, so the nested call has
+@@ -925,6 +1183,7 @@ void hle_d3d8_push_constants_sync(void)
+     }
+     g_pb_walks++;
+     walking = 1;
++    tracing = pb_trace() || pb_surface_trace();
+     va = g_pb_scan;
+     while (va != put) {
+         uint32_t w, count, method, i;
+@@ -965,7 +1224,36 @@ void hle_d3d8_push_constants_sync(void)
+         method = w & 0x1FFCu;
+         if (inl)
+             hle_d3d8_texture_queue_reach(va);
+-        if (pb_trace()) {
++        /* The two methods that make up most of the buffer, in one go: a run
++         * of index pairs, and constants four at a time. */
++        if (!tracing && inl && guest_readable(va + 4u, 4ull * count)) {
++            const uint32_t *d = (const uint32_t *)HLE_PTR(va + 4u);
++            if (method == PB_ELEM16 && ((w & 0x40000000u) || count == 1u)) {
++                if (g_w_group && !g_w_nodraw && count &&
++                    g_w_nidx + 2u * count < (1u << 22) &&
++                    w_grow(&g_w_idx, &g_w_cidx, g_w_nidx + 2u * count)) {
++                    uint32_t *o = g_w_idx + g_w_nidx, k;
++                    for (k = 0; k < count; k++) {
++                        o[2u * k] = d[k] & 0xFFFFu;
++                        o[2u * k + 1u] = d[k] >> 16;
++                    }
++                    g_w_nidx += 2u * count;
++                    va += 4u + 4u * count;
++                    words += count;
++                    continue;
++                }
++            } else if (method == PB_CONST_FIRST && !(w & 0x40000000u) && count &&
++                       count <= 32u && !(count & 3u)) {
++                uint32_t k;
++                for (k = 0; k < count; k += 4u)
++                    pb_constant(g_pb_load++, (const float *)(d + k));
++                memcpy(g_pb_cur, d + count - 4u, sizeof g_pb_cur);
++                va += 4u + 4u * count;
++                words += count;
++                continue;
++            }
++        }
++        if (tracing) {
+             uint32_t k;
+             for (k = 0; k < count && k < 64u && guest_readable(va + 4u + 4u * k, 4u); k++)
+                 fprintf(stderr, "[PB swap %lu] 0x%08X method 0x%04X = 0x%08X%s\n",
+@@ -1012,7 +1300,7 @@ void hle_d3d8_push_constants_sync(void)
+                 }
+             }
+         }
+-        if (pb_surface_trace() && method + 4u * count > 0x0200u && method < 0x0220u) {
++        if (tracing && pb_surface_trace() && method + 4u * count > 0x0200u && method < 0x0220u) {
+             uint32_t k;
+             for (k = 0; k < count && guest_readable(va + 4u + 4u * k, 4u); k++)
+                 fprintf(stderr, "[PB-SURF swap %lu] method 0x%04X = 0x%08X%s\n",
+@@ -1299,12 +1587,15 @@ HLE_ORIGINAL(D3D_BlockOnTime);
+ HLE_ORIGINAL(D3D_BlockOnResource);
+ HLE_ORIGINAL(D3DResource_BlockUntilNotBusy);
+ 
++void xbox_Nv2aAckNow(void);              /* xbox_memory_layout.c */
++
+ HLE_EXPORT(CDevice_KickOff)
+ {
+     static int seen;
+     wait_point("CDevice_KickOff", &seen);
+     if (hle_original_CDevice_KickOff)
+         HLE_CALL_ORIGINAL(CDevice_KickOff);
++    xbox_Nv2aAckNow();
+ }
+ 
+ HLE_EXPORT(D3D_KickOffAndWaitForIdle)
+diff --git a/xboxrecomp/src/kernel/xbox_memory_layout.c b/xboxrecomp/src/kernel/xbox_memory_layout.c
+index 52d2a02..78f4f14 100644
+--- a/xboxrecomp/src/kernel/xbox_memory_layout.c
++++ b/xboxrecomp/src/kernel/xbox_memory_layout.c
+@@ -2950,6 +2950,21 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
+     return 0;
+ }
+ 
++/* The same answers on the calling thread, straight after a kickoff: the title
++ * must not find the GPU still busy because the ack thread has not run yet. */
++void xbox_Nv2aAckNow(void)
++{
++    volatile uint32_t *put, *get;
++    if (!g_nv2a_memory)
++        return;
++    put = (volatile uint32_t *)((char *)g_nv2a_memory + NV2A_USER_DMA_PUT);
++    get = (volatile uint32_t *)((char *)g_nv2a_memory + NV2A_USER_DMA_GET);
++    if (*get != *put)
++        *get = *put;
++    fence_mirrors_tick();
++    counter_mirrors_tick();
++}
++
+ static void xbox_Nv2aAckStart(void)
+ {
+     g_nv2a_ack_stop = 0;
